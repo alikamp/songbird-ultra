@@ -1,0 +1,187 @@
+# songbird-ultra
+towards super simulation on consumer hardware
+# songbird-ultra
+
+**Exact conserved quantities for any sub-region of a compressed scientific field, read without decoding it.**
+
+A global conservation layer makes a field's *total* integral exact. That is a different
+guarantee from making *every sub-region* exact — and sub-regions are what analysts
+actually query: a storm cell, a cluster, a wake, a slab. Correcting the total
+redistributes error rather than removing it, so it can pile up in one region and cancel
+against another.
+
+| field | global E error after correction | worst region, no correction | worst region, global correction | worst region, per-block |
+|---|---|---|---|---|
+| diffusion_blobs | 2.22e-16 | 4.586% | 4.391% | **0.000%** |
+| kolmogorov_synth | 1.11e-16 | 3.375% | 1.459% | **0.000%** |
+| ns2d_turbulence | 0.00e+00 | 2.371% | 1.678% | **0.000%** |
+| shear_layer | 1.11e-16 | 4.781% | 4.598% | **0.000%** |
+
+A single global scale pins the total to 2e-16 while leaving the worst sub-region off by
+4.4–4.6% on smooth fields — barely moved from doing nothing. Cost to upgrade from one
+guarantee to the other: **one float per block.**
+
+This repo is the storage-case mechanism: which conserved quantities can be made exact
+per region, how, and where the boundary is.
+
+---
+
+## What you get, by invariant kind
+
+### Linear invariants — free, any number
+
+Pin each block's DC coefficient. DC *is* the block mean, so mass is exact with no
+correction at all. For a vector field, each component's DC gives that momentum component
+the same way — a 3D velocity field gets mass plus three momenta per block for the cost of
+four unquantised numbers.
+
+Measured per-block mass error: `6.7e-15` to `6.8e-16` across all fields and block sizes.
+
+### Any one quadratic invariant — one float per block, always feasible
+
+Scale the AC coefficients only, with DC pinned, so the linear invariants stay untouched
+while the quadratic one lands exactly.
+
+| field | B | infeasible blocks | per-block error |
+|---|---|---|---|
+| diffusion_blobs | 32 | 0.0% | 2.92e-16 |
+| kolmogorov_synth | 32 | 0.0% | 4.81e-16 |
+| ns2d_turbulence | 32 | 0.0% | 2.85e-16 |
+| shear_layer | 32 | 0.0% | 1.67e-16 |
+
+It need not be energy. Enstrophy alone corrects to `1.7e-16` the same way; any
+positive-definite diagonal quadratic form in the block basis qualifies.
+
+### Two quadratic invariants — a characterised boundary
+
+Not achieved, and the obstruction is now understood rather than guessed. Three
+constructions were built and tested:
+
+1. **Multiplicative two-band scaling** — 95–100% of blocks infeasible on every field
+   except broadband noise.
+2. **Additive refill** of top-band slots quantisation had zeroed — rescues smooth fields
+   partially (100% → 55.6% infeasible on diffusion, 96.9% → 29.7% on shear) but goes
+   0% → 100% infeasible on broadband.
+3. **Unified bidirectional top-band parameter**, able to attenuate *or* refill — reaches
+   0% infeasible on broadband but doubles its reconstruction error (1.71e-2 → 3.85e-2),
+   and still 84–100% infeasible on physical turbulence.
+
+A band-width sweep (0.25, 0.10, 0.04) moved feasibility not at all on the three solver
+fields. And the infeasible blocks are not a negligible remainder to patch over — they
+hold 48–100% of the field's energy and enstrophy.
+
+**Diagnosis.** Once quantisation has fixed a block's spectral shape, reweighting what
+survives cannot hit two independent spectral moments: the surviving coefficients do not
+span enough of the (energy, enstrophy) plane. An earlier reading — "the high band is
+empty, you cannot amplify zero" — is incomplete, since construction 3 can refill the high
+band and still fails.
+
+The direction this points: any construction adding degrees of freedom the *surviving*
+coefficients don't have — a second transform, a coarse residual layer — rather than
+reweighting. Open, and a good problem.
+
+---
+
+## How it works
+
+1. **Transform block-locally.** Orthonormal DCT per non-overlapping block. Blocks are
+   orthogonal subspaces, so Parseval holds per block and energies sum over any
+   block-aligned region exactly.
+2. **Pin DC.** Mass (and each momentum component, for vector fields) becomes exact by
+   construction — no correction pass, no iteration.
+3. **Quantise the AC coefficients.** The only lossy step.
+4. **Correct one quadratic invariant per block.** One scale on the AC coefficients,
+   closed form, solved per block.
+5. **Split boundary from interior so the corrections decouple.** Faces depend only on
+   boundary modes; corrections act only on interior modes. Neighbours need to *agree* on
+   boundary values, not store them exactly, so boundaries are quantised at the same
+   tolerance. This is static condensation; the interior modes are bubble functions.
+6. **Read a region.** Sum the per-block contributions over its blocks, plus the stored
+   face-coupling scalars for its internal edges. No inverse transform.
+
+Step 5 is what makes step 4 possible at all: band scaling changes a block's boundary
+values, which changes the faces it shares, so without the split no block can be solved
+alone. With it, the decoupling is exact — perturbing *every* interior coefficient by 30%
+random noise leaves every face term bit-identical (`face drift = 0.00e+00`).
+
+### What the faces cost
+
+Energy has zero coupling range, so region reads are free. Enstrophy couples across block
+edges, so the intra-block read alone is short by the boundary terms — measurably
+perimeter-over-area, halving with each doubling of B:
+
+```
+diffusion_blobs   B=4  2.50e-01   B=8  1.25e-01   B=16  6.25e-02   B=32  3.22e-02
+```
+
+Storing two face scalars per block restores exactness, for 3.12% overhead at B=8, 0.78%
+at B=16, **0.20% at B=32**. In 3D a block has three faces, so B=32 costs three floats per
+32,768 values — about 0.01%. The overhead gets cheaper in 3D, which is the target.
+
+With faces stored, both invariants read exactly for arbitrary block-aligned regions:
+
+| field | B | overhead | global E | global Z | region E | region Z |
+|---|---|---|---|---|---|---|
+| diffusion_blobs | 32 | 0.20% | 2.22e-16 | 1.35e-16 | 3.59e-16 | 3.61e-16 |
+| ns2d_turbulence | 32 | 0.20% | 0.00e+00 | 1.97e-16 | 0.00e+00 | 3.21e-16 |
+| shear_layer | 32 | 0.20% | 2.22e-16 | 0.00e+00 | 3.45e-16 | 2.32e-16 |
+| kolmogorov_synth | 32 | 0.20% | 2.18e-16 | 0.00e+00 | 2.18e-16 | 3.01e-16 |
+
+---
+
+## Why not just put the number in a header
+
+A header value can disagree with the data it describes, can't answer for a sub-region,
+and doesn't survive truncation. A value the correction *enforces* can't drift from the
+reconstruction, holds for any subset of blocks, and holds at any prefix of the store —
+truncate it and the partial store still reports exactly what it currently holds.
+
+---
+
+## Files
+
+| file | what it does |
+|---|---|
+| `corpus.py` | Generates `data/*.npy`: four 2D regimes spanning three orders of magnitude in smoothness. Three are solver output (pseudo-spectral Navier–Stokes, a Kelvin–Helmholtz shear layer, diffusion), one synthetic `k^-5/3` control. |
+| `songbird_region_reads.py` | The region-read mechanism: per-block invariants, face couplings, exact queries on arbitrary block-aligned regions. |
+| `songbird_bubble_split.py` | The boundary/interior split. Demonstrates exact decoupling and the per-block energy correction; records the enstrophy obstruction. |
+| `songbird_invariant_strata.py` | The canonical result: all three strata with their evidence, including the two-quadratic boundary. **Start here.** |
+
+### Paused line: in-loop compressed-state LBM
+
+Kept because the findings stand on their own, though the direction is parked in favour
+of the storage case.
+
+| file | what it does |
+|---|---|
+| `songbird_inloop_2d.py` | Error *structure*, not magnitude, is what destabilises a solver reading from a compressed store. A whole-domain quantiser never diverges on a D2Q9 cylinder, degrading gracefully to ~14% velocity error; a blockwise quantiser of the same nominal error diverges every time, faster as tolerance loosens. |
+| `songbird_lapped.py` | Critically-sampled MDCT (Princen–Bradley window, perfect reconstruction to 1e-14). Block-local *and* boundary-continuous. Stable where independent blocks diverge, at 3–7× better compression. |
+| `realcodec.py` | Against real ZFP: lapped + per-node restore holds 0.35–2.4% velocity error at ~31×, where ZFP + the same restore gives 3.8–9.1% at 19–25× — while carrying a cruder entropy coder. |
+| `lapzfp.py` | A negative result worth keeping: feeding MDCT coefficients to ZFP collapses the ratio from 17–29× to 4.7–7.5×. ZFP is a spatial codec, not a general entropy coder; stacking two decorrelating transforms subtracts. |
+| `songbird_allocation.py` | Attention-routed and band-tilted bit allocation over lapped blocks. Under zero-sum allocation routing cannot improve the ratio by construction, and it didn't improve accuracy either — flat per-block quantisation with the restore won. `make_codec(0, 0)` is that winning configuration. |
+
+---
+
+## Scope
+
+Everything here is 2D, on 256² fields, three of which come from solvers in `corpus.py`
+rather than a community benchmark. The in-loop results use one real codec (ZFP), a crude
+divergence criterion, and a self-consistency reference rather than a literature value.
+Real benchmark data and 3D are next.
+
+The strata should be basis- and data-independent by the argument; confirming that on
+Hurricane Isabel is the cheapest next check, and the linear and one-quadratic strata are
+the load-bearing claims.
+
+## Related
+
+- [conserved-field-compression](https://github.com/alikamp/conserved-field-compression) —
+  the codec-agnostic closed-form layer this builds on. Its guarantee is the global
+  integral; this repo's is the regional one.
+- [kpbm](https://github.com/alikamp/kpbm) — D3Q19 solver with a field-local stabiliser.
+  Validation Section 3 is the in-loop compressed-state case the paused line above
+  reproduces and reframes.
+
+## License
+
+Apache 2.0.
