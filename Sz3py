@@ -1,0 +1,38 @@
+"""Minimal ctypes binding to SZ3 (header-only, built via szwrap/sz3wrap.cpp)."""
+import ctypes, os, numpy as np
+_lib = ctypes.CDLL(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                'szwrap', 'libsz3wrap.so'))
+_lib.sz3_compress_d.restype = ctypes.c_size_t
+_lib.sz3_compress_d.argtypes = [ctypes.POINTER(ctypes.c_double), ctypes.c_int,
+                                ctypes.POINTER(ctypes.c_size_t), ctypes.c_double,
+                                ctypes.c_char_p, ctypes.c_size_t]
+_lib.sz3_bound_d.restype = ctypes.c_size_t
+_lib.sz3_bound_d.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_size_t)]
+_lib.sz3_decompress_d.restype = ctypes.c_int
+_lib.sz3_decompress_d.argtypes = [ctypes.c_char_p, ctypes.c_size_t,
+                                  ctypes.POINTER(ctypes.c_double), ctypes.c_int,
+                                  ctypes.POINTER(ctypes.c_size_t)]
+
+def _dims(shape):
+    arr = (ctypes.c_size_t*len(shape))(*shape)
+    return len(shape), arr
+
+def compress(a, abs_eb):
+    a = np.ascontiguousarray(a, dtype=np.float64)
+    nd, dims = _dims(a.shape)
+    cap = _lib.sz3_bound_d(nd, dims)
+    if cap == 0: raise RuntimeError('sz3 size bound failed')
+    buf = ctypes.create_string_buffer(cap)
+    n = _lib.sz3_compress_d(a.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                            nd, dims, float(abs_eb), buf, cap)
+    if n == 0: raise RuntimeError('sz3 compress failed')
+    return bytes(buf[:n]), a.shape
+
+def decompress(blob, shape):
+    out = np.empty(shape, dtype=np.float64)
+    nd, dims = _dims(shape)
+    rc = _lib.sz3_decompress_d(blob, len(blob),
+                               out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                               nd, dims)
+    if rc != 0: raise RuntimeError('sz3 decompress failed')
+    return out
