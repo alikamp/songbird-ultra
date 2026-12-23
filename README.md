@@ -1,6 +1,10 @@
-# songbird-ultra
-towards super simulation on consumer hardware
-# songbird-ultra
+
+
+## Related
+
+- [conserved-field-compression](https://github.com/alikamp/conserved-field-compression) —
+  the codec-agnostic closed-form layer this builds on. Its guarantee is the global
+  integral; this repo's is the regional one.# songbird-ultra
 
 **Exact conserved quantities for any sub-region of a compressed scientific field, read without decoding it.**
 
@@ -52,10 +56,30 @@ while the quadratic one lands exactly.
 It need not be energy. Enstrophy alone corrects to `1.7e-16` the same way; any
 positive-definite diagonal quadratic form in the block basis qualifies.
 
-### Two quadratic invariants — a characterised boundary
+### Two quadratic invariants — available on real data, obstructed on smooth idealised fields
 
-Not achieved, and the obstruction is now understood rather than guessed. Three
-constructions were built and tested:
+Feasibility tracks **spectral breadth**. Real measured data carries broadband content, so
+the surviving coefficients span enough of the (energy, enstrophy) plane for the two-target
+solve to close. Smooth solver fields with steep spectra do not.
+
+| field | B | blocks where both are infeasible |
+|---|---|---|
+| astro_2d (Hubble) | 64 | **4.2%** |
+| astro_2d (Hubble) | 32 | 37.5% |
+| fmri_slice (real) | 32 | 14.3% |
+| fmri_3d (real) | 8 / 16 | 19.7% / 23.3% |
+| turb_3d (k^-11/3) | 8 / 16 | **0.0%** |
+| diffusion_blobs | 32 | 100.0% |
+| ns2d_turbulence | 32 | 95.3% |
+| shear_layer | 32 | 29.7% |
+
+Larger blocks help for the same reason — more coefficients, more spectral span — which is
+the 37.5% → 4.2% jump on the astronomical image. So on real instrument data both
+quadratics are largely obtainable, and the hard case is very smooth idealised fields
+rather than the rule.
+
+Where it *is* obstructed, the obstruction is understood rather than guessed. Three
+constructions were built and tested on the smooth fields:
 
 1. **Multiplicative two-band scaling** — 95–100% of blocks infeasible on every field
    except broadband noise.
@@ -67,8 +91,8 @@ constructions were built and tested:
    and still 84–100% infeasible on physical turbulence.
 
 A band-width sweep (0.25, 0.10, 0.04) moved feasibility not at all on the three solver
-fields. And the infeasible blocks are not a negligible remainder to patch over — they
-hold 48–100% of the field's energy and enstrophy.
+fields. And on those fields the infeasible blocks are not a negligible remainder to patch
+over — they hold 48–100% of the field's energy and enstrophy.
 
 **Diagnosis.** Once quantisation has fixed a block's spectral shape, reweighting what
 survives cannot hit two independent spectral moments: the surviving coefficients do not
@@ -127,6 +151,18 @@ With faces stored, both invariants read exactly for arbitrary block-aligned regi
 | shear_layer | 32 | 0.20% | 2.22e-16 | 0.00e+00 | 3.45e-16 | 2.32e-16 |
 | kolmogorov_synth | 32 | 0.20% | 2.18e-16 | 0.00e+00 | 2.18e-16 | 3.01e-16 |
 
+### In 3D
+
+A block has three faces, so the overhead is three scalars per `B³` values and falls as
+`1/B³`. Measured, not extrapolated:
+
+| field | B | overhead | global E | global Z | region E | region Z |
+|---|---|---|---|---|---|---|
+| fmri_3d (real) | 8 | 0.586% | 3.94e-16 | 1.42e-16 | 3.56e-16 | 2.00e-16 |
+| fmri_3d (real) | 16 | **0.073%** | 3.94e-16 | 2.89e-16 | 5.81e-16 | 3.81e-16 |
+| turb_3d | 8 | 0.586% | 4.39e-16 | 2.15e-16 | 4.33e-16 | 2.10e-16 |
+| turb_3d | 16 | **0.073%** | 4.39e-16 | 0.00e+00 | 5.22e-16 | 2.91e-16 |
+
 ---
 
 ## Why not just put the number in a header
@@ -146,6 +182,7 @@ truncate it and the partial store still reports exactly what it currently holds.
 | `songbird_region_reads.py` | The region-read mechanism: per-block invariants, face couplings, exact queries on arbitrary block-aligned regions. |
 | `songbird_bubble_split.py` | The boundary/interior split. Demonstrates exact decoupling and the per-block energy correction; records the enstrophy obstruction. |
 | `songbird_invariant_strata.py` | The canonical result: all three strata with their evidence, including the two-quadratic boundary. **Start here.** |
+| `strata3d.py` | The 3D mechanism and the real-data confirmation: per-block 3D DCT, three face scalars per block, measured overhead, and the strata run on a Hubble image, an fMRI slice and a real 3D fMRI volume. |
 
 ### Paused line: in-loop compressed-state LBM
 
@@ -164,20 +201,29 @@ of the storage case.
 
 ## Scope
 
-Everything here is 2D, on 256² fields, three of which come from solvers in `corpus.py`
-rather than a community benchmark. The in-loop results use one real codec (ZFP), a crude
-divergence criterion, and a self-consistency reference rather than a literature value.
-Real benchmark data and 3D are next.
+The strata are confirmed in 2D and 3D, on solver fields (`corpus.py`) and on real measured
+data — a Hubble image and an fMRI volume, both bundled with `astropy` and `nibabel` so the
+checks run without a download. The 3D fields are 96×96×16 (real) and 64³ (synthetic);
+the 2D fields 256² to 256×384.
 
-The strata should be basis- and data-independent by the argument; confirming that on
-Hurricane Isabel is the cheapest next check, and the linear and one-quadratic strata are
-the load-bearing claims.
+Not yet done: a community compression benchmark. Hurricane Isabel through SDRBench is the
+one reviewers will expect, and `corpus.py`'s loader takes a path to it directly. The
+in-loop results in the paused section use one real codec (ZFP), a crude divergence
+criterion, and a self-consistency reference rather than a literature value.
 
 ## Related
 
 - [conserved-field-compression](https://github.com/alikamp/conserved-field-compression) —
   the codec-agnostic closed-form layer this builds on. Its guarantee is the global
   integral; this repo's is the regional one.
+- [kpbm](https://github.com/alikamp/kpbm) — D3Q19 solver with a field-local stabiliser.
+  Validation Section 3 is the in-loop compressed-state case the paused line above
+  reproduces and reframes.
+
+## License
+
+Apache 2.0.
+
 - [kpbm](https://github.com/alikamp/kpbm) — D3Q19 solver with a field-local stabiliser.
   Validation Section 3 is the in-loop compressed-state case the paused line above
   reproduces and reframes.
