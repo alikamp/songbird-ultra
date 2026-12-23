@@ -1,0 +1,248 @@
+{
+ "cells": [
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "# D2Q9 LBM with in-loop compression\n",
+    "\n",
+    "Does a conservation-exact compressed store survive being *iterated on*?\n",
+    "\n",
+    "Taylor-Green vortex decay, BGK collision, periodic. The nine distribution arrays are\n",
+    "compressed and decompressed every N steps, so quantization error re-enters the solver\n",
+    "and compounds. Two variants:\n",
+    "\n",
+    "- **plain** \u2014 DCT + uniform quantization per direction\n",
+    "- **dc_exact** \u2014 the same, with the DC coefficient of each direction kept unquantized\n",
+    "\n",
+    "Mass `sum_i f_i` and momentum `sum_i f_i c_i` are *linear* in the distributions, and DC\n",
+    "is the block mean, so keeping DC makes both exact by construction. Kinetic energy is a\n",
+    "nonlinear function of the moments and is controlled by neither \u2014 that part stays open.\n",
+    "\n",
+    "Runtime ~1-2 min for the main comparison, ~4 min with the sweep."
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## 1. D2Q9 solver"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "import numpy as np, time\n",
+    "from scipy.fft import dctn, idctn\n",
+    "\n",
+    "C = np.array([[0,0],[1,0],[0,1],[-1,0],[0,-1],[1,1],[-1,1],[-1,-1],[1,-1]])\n",
+    "W = np.array([4/9] + [1/9]*4 + [1/36]*4)\n",
+    "Q = 9\n",
+    "\n",
+    "def equilibrium(rho, ux, uy):\n",
+    "    cu = C[:,0,None,None]*ux + C[:,1,None,None]*uy\n",
+    "    return W[:,None,None]*rho*(1 + 3*cu + 4.5*cu*cu - 1.5*(ux*ux + uy*uy))\n",
+    "\n",
+    "def moments(f):\n",
+    "    rho = f.sum(0)\n",
+    "    return rho, (C[:,0,None,None]*f).sum(0)/rho, (C[:,1,None,None]*f).sum(0)/rho\n",
+    "\n",
+    "def stream(f):\n",
+    "    for i in range(Q):\n",
+    "        f[i] = np.roll(f[i], (C[i,0], C[i,1]), axis=(0,1))\n",
+    "    return f\n",
+    "\n",
+    "def taylor_green(n, U0=0.04, kx=1, ky=1):\n",
+    "    x = 2*np.pi*np.arange(n)/n\n",
+    "    X, Y = np.meshgrid(x, x, indexing='ij')\n",
+    "    return np.ones((n,n)), U0*np.cos(kx*X)*np.sin(ky*Y), -U0*np.sin(kx*X)*np.cos(ky*Y)\n",
+    "\n",
+    "print(\"solver ready\")"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## 2. The two in-loop compressors"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "def entropy_bits(sym):\n",
+    "    _, cnt = np.unique(sym, return_counts=True); p = cnt/cnt.sum()\n",
+    "    return float(-(p*np.log2(p)).sum()*sym.size)\n",
+    "\n",
+    "def compress_plain(f, eps):\n",
+    "    out = np.empty_like(f); bits = 0.0\n",
+    "    for i in range(Q):\n",
+    "        Ci = dctn(f[i], norm='ortho'); q = eps*f[i].std()\n",
+    "        cnt = np.round(Ci/q).astype(np.int64)\n",
+    "        out[i] = idctn((cnt*q).astype(np.float64), norm='ortho')\n",
+    "        bits += entropy_bits(cnt.ravel())\n",
+    "    return out, bits\n",
+    "\n",
+    "def compress_dc_exact(f, eps):\n",
+    "    out = np.empty_like(f); bits = 0.0\n",
+    "    for i in range(Q):\n",
+    "        Ci = dctn(f[i], norm='ortho'); q = eps*f[i].std()\n",
+    "        cnt = np.round(Ci/q).astype(np.int64)\n",
+    "        coef = (cnt*q).astype(np.float64)\n",
+    "        coef[0,0] = Ci[0,0]                 # exact DC -> exact per-direction sum\n",
+    "        out[i] = idctn(coef, norm='ortho')\n",
+    "        bits += entropy_bits(cnt.ravel()) + 32     # pay for the stored DC\n",
+    "    return out, bits\n",
+    "\n",
+    "print(\"compressors ready\")"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## 3. Run loop"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "def run(n=128, steps=4000, tau=0.6, every=20, mode='none', eps=0.02):\n",
+    "    rho, ux, uy = taylor_green(n)\n",
+    "    f = equilibrium(rho, ux, uy)\n",
+    "    m0  = f.sum()\n",
+    "    px0 = (C[:,0,None,None]*f).sum(); py0 = (C[:,1,None,None]*f).sum()\n",
+    "    hist, total_bits, n_comp = [], 0.0, 0\n",
+    "    for s in range(steps):\n",
+    "        rho, ux, uy = moments(f)\n",
+    "        f += -(f - equilibrium(rho, ux, uy))/tau\n",
+    "        f = stream(f)\n",
+    "        if mode != 'none' and (s+1) % every == 0:\n",
+    "            f, b = (compress_plain if mode == 'plain' else compress_dc_exact)(f, eps)\n",
+    "            total_bits += b; n_comp += 1\n",
+    "        if (s+1) % 100 == 0:\n",
+    "            rho, ux, uy = moments(f)\n",
+    "            hist.append((s+1, float(f.sum()),\n",
+    "                         float((C[:,0,None,None]*f).sum()),\n",
+    "                         float((C[:,1,None,None]*f).sum()),\n",
+    "                         float(0.5*(rho*(ux*ux + uy*uy)).sum())))\n",
+    "        if not np.isfinite(f).all():\n",
+    "            return None, hist, m0, (px0, py0), total_bits, n_comp, s\n",
+    "    return f, hist, m0, (px0, py0), total_bits, n_comp, steps\n",
+    "\n",
+    "print(\"run loop ready\")"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## 4. Main comparison"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "N, STEPS, EVERY, EPS = 128, 4000, 20, 0.02\n",
+    "raw_bits = N*N*Q*32\n",
+    "t0 = time.time()\n",
+    "\n",
+    "ref, h_ref, m0, (px0, py0), _, _, _ = run(N, STEPS, every=EVERY, mode='none')\n",
+    "print(f\"reference done ({time.time()-t0:.0f}s)\")\n",
+    "\n",
+    "results = {'none': (ref, h_ref, 0.0, 0)}\n",
+    "for mode in ['plain', 'dc_exact']:\n",
+    "    fo, h, _, _, bits, ncomp, reached = run(N, STEPS, every=EVERY, mode=mode, eps=EPS)\n",
+    "    results[mode] = (fo, h, bits, ncomp)\n",
+    "    print(f\"{mode} done, reached step {reached} ({time.time()-t0:.0f}s)\")\n",
+    "\n",
+    "print(f\"\\n{'mode':>10} {'mass drift':>13} {'|dpx|':>11} {'|dpy|':>11} \"\n",
+    "      f\"{'KE rel':>10} {'NRMSE':>10} {'ratio':>8}\")\n",
+    "for mode, (fo, h, bits, ncomp) in results.items():\n",
+    "    if fo is None:\n",
+    "        print(f\"{mode:>10}   DIVERGED\"); continue\n",
+    "    _, m, px, py, ke = h[-1]\n",
+    "    ke_ref = h_ref[-1][4]\n",
+    "    nr = 0.0 if mode == 'none' else float(np.sqrt(((fo-ref)**2).mean())/(ref.max()-ref.min()))\n",
+    "    ratio = raw_bits/(bits/ncomp) if ncomp else float('inf')\n",
+    "    print(f\"{mode:>10} {abs(m-m0)/abs(m0):13.3e} {abs(px-px0):11.3e} {abs(py-py0):11.3e} \"\n",
+    "          f\"{abs(ke-ke_ref)/ke_ref:10.3e} {nr:10.3e} {ratio:8.1f}\")"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## 5. Does the drift compound?\n",
+    "\n",
+    "The question that separates 'compresses well' from 'survives iteration'."
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "hp, hd = results['plain'][1], results['dc_exact'][1]\n",
+    "print(f\"{'step':>6} {'plain |dpx|':>14} {'dc_exact |dpx|':>16}\")\n",
+    "for i in range(0, len(hp), max(1, len(hp)//10)):\n",
+    "    print(f\"{hp[i][0]:6d} {abs(hp[i][2]-px0):14.3e} {abs(hd[i][2]-px0):16.3e}\")"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## 6. Headroom \u2014 how hard can you compress before the physics breaks?\n",
+    "\n",
+    "The point of this cell: the conservation guarantee is **decoupled from the compression\n",
+    "ratio**. Crank the quantizer and mass/momentum stay exact; only fidelity degrades."
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "_, h_ref2, m0, (px0, py0), _, _, _ = run(N, 2000, every=20, mode='none')\n",
+    "ke_ref2 = h_ref2[-1][4]\n",
+    "print(f\"{'eps':>6} {'mode':>9} {'ratio':>8} {'mass drift':>12} {'|dpx|':>11} {'KE rel':>10}\")\n",
+    "for eps in [0.02, 0.1, 0.3, 1.0, 2.0]:\n",
+    "    for mode in ['plain', 'dc_exact']:\n",
+    "        fo, h, _, _, bits, ncomp, reached = run(N, 2000, every=20, mode=mode, eps=eps)\n",
+    "        if fo is None:\n",
+    "            print(f\"{eps:6.2f} {mode:>9}   DIVERGED at step {reached}\"); continue\n",
+    "        _, m, px, py, ke = h[-1]\n",
+    "        print(f\"{eps:6.2f} {mode:>9} {raw_bits/(bits/ncomp):8.1f} {abs(m-m0)/abs(m0):12.3e} \"\n",
+    "              f\"{abs(px-px0):11.3e} {abs(ke-ke_ref2)/ke_ref2:10.3e}\")"
+   ]
+  }
+ ],
+ "metadata": {
+  "kernelspec": {
+   "display_name": "Python 3",
+   "language": "python",
+   "name": "python3"
+  },
+  "language_info": {
+   "name": "python",
+   "version": "3.11"
+  }
+ },
+ "nbformat": 4,
+ "nbformat_minor": 5
+}
