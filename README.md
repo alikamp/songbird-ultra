@@ -28,6 +28,87 @@ per region, how, and where the boundary is.
 
 ---
 
+## What changes for someone using an archive
+
+Before, reading a conserved quantity for part of a compressed dataset meant fetching that
+region's bytes, running the codec, and accepting an approximation. Now it is read
+directly, exactly, without decompressing anything.
+
+| | before | after | change |
+|---|---|---|---|
+| accuracy vs the original | 3.1e-05 avg, 1.0e-04 worst | exact | approximate → exact |
+| I/O per region query | the region's compressed bytes | 8 bytes per block | 92×–5,742× less |
+| query time | decompress + sum | sum | tens of times faster |
+| storage | baseline | +3 float64 per block | 1.00–1.31× with ZFP |
+
+The I/O figure is the robust one — it is a property of the layout and widens with block
+size (92× at B=8, 720× at B=16, 5,742× at B=32). The timing figure comes from a Python
+implementation and would move with a real one.
+
+The consequence worth leading with: **a 1 TB compressed archive screens from a 174 MB
+sidecar.** The conservation summary of a terabyte fits in memory, which turns a batch job
+into an interactive one.
+
+### Budget closure — the sharpest case
+
+Isabel ships all six hydrometeor species, so the sum of the species against the summed
+field is a real atmospheric closure check, and it is a quantity that **must be exactly
+zero**:
+
+```
+residual from the codec  : median 3.679e-06   worst 2.013e-03
+residual from the sidecar: median 1.403e-16   worst 7.330e-16
+```
+
+Four parts per million typically is fine for most science. A **0.2% residual on a budget
+that must be zero** is the kind of number that makes a reviewer ask whether your closure
+is physics or compression artifact. That is the case this removes, and it needs no
+multiplier to state.
+
+### Why differences are where it bites
+
+A conservation check is a difference of two large nearly-equal quantities, and
+differencing amplifies relative error by the ratio of total to change. Measured on
+consecutive Isabel timesteps, same region, ZFP at 0.02σ:
+
+| field | Δt | change / total | error on the quantity | error on the change | amplification |
+|---|---|---|---|---|---|
+| TC | 1 h | 0.136% | 8.8e-06 | 9.1e-04 | **103×** |
+| TC | 4 h | 0.301% | 8.8e-06 | 5.2e-04 | 58× |
+| CLOUD | 1 h | 32.6% | 1.3e-05 | 8.3e-05 | 6× |
+| CLOUD | 4 h | 68.5% | 1.3e-05 | 4.3e-05 | 3× |
+
+Amplification tracks 1/(relative change) across both fields, both quantities and three
+intervals. **The slower a quantity varies, the worse the corruption of its change** — so
+nearly-conserved quantities are the worst case, and nearly-conserved quantities are
+exactly what conservation checks are about. From the sidecar every one of those is 0.
+
+Two honest bounds on this. Codec errors at adjacent timesteps are correlated, so they
+partly cancel — the naive prediction for TC at Δt=1 is ~700× and the measurement is 103×.
+And the same geometry does *not* amplify for spatial slab differences, where growing the
+region shrinks its relative error as fast as the thinning difference raises the
+amplification; those cancel and the factor stays at 1–2×.
+
+### What that is worth in compression ratio
+
+Removing the tendency constraint lets you compress to whatever the *field* needs rather
+than what its differences need. At matched tendency accuracy:
+
+| target | tendency-limited | field-limited | gain |
+|---|---|---|---|
+| 5% | 85.1× | 110.3× | 1.3× |
+| 1% | 58.6× | 110.3× | 1.9× |
+| 0.1% | 26.2× | 58.6× | **2.2×** |
+
+About 2×, consistent across TC and CLOUD, growing as the target tightens. It is capped
+structurally and more work will not raise it: TC's amplification is ~5×, so the layer
+buys 5× looser tolerance, but compression ratio grows roughly *logarithmically* in
+tolerance, so 5× of tolerance headroom converts to under 2× of ratio. Halving an archive
+at equal science is a real budget line; it is not a category change and should not be
+sold as one.
+
+---
+
 ## It's a layer, not a codec
 
 The guarantee rides on top of whatever codec a facility already runs. Nothing in it
@@ -151,6 +232,29 @@ own numerical noise, landing at 9.8e-09 instead of 1e-16 on `fmri_slice`. Cappin
 amplification at `S_MAX` and synthesising above the cap restores machine precision. Worth
 recording as an argument for testing a layer like this on more than one backend.
 
+### Two further things the archive gets wrong
+
+**Extrema, badly.** 41.7% of blocks overshoot the true maximum and 91.7% undershoot the
+true minimum. The failure mode this causes is silent: anything downstream that assumes
+the compressed data respects the original's range will misplace or discard values. A test
+in this repo's own development tripped on exactly that and threw away 43% of its data
+without raising an error, because `np.histogram` drops values below its first bin edge
+and ZFP had pushed a constant background a thousandth below it. Two more floats per block
+fix it.
+
+(Histograms themselves are *not* badly wrong, contrary to an earlier reading of that same
+bug — clamped properly they come back at 0.014%–0.671% global L1 error, and 0.042% mean
+per region. Distributional queries on compressed archives are in good shape.)
+
+**Nothing is certified.** A codec's error bound is a box constraint per cell — the true
+value is in `[x̂ − τ, x̂ + τ]` — and that is information nobody uses. It gives rigorous
+bounds on any monotone query for free, with no sidecar at all. Measured on a real volume,
+the true threshold count landed inside the box-derived interval every time, and the
+ambiguous fraction was 0.002%–2.2%; only cells within τ of the decision boundary can be
+wrong at all. Projecting the codec output onto the feasible set (box, plus the stored
+extrema, mass and energy) also improves reconstruction NRMSE by 1.00×–1.15× for free,
+without ever violating the box.
+
 Each backend is a five-line class. Adding MGARD or anything else block-decomposable means
 writing one more.
 
@@ -218,12 +322,29 @@ against my own expectation about which field would be which. `CLOUD` is *rough*
 two-quadratic solve largely closes. `U` is *smoother than my shear layer* (0.013 / 0.016)
 because velocity fields are large-scale, and it does not close at all:
 
-| field | smoothness | B | 2-quad infeasible |
-|---|---|---|---|
-| Isabel CLOUD 2D | 0.135 | 32 / 64 | **0.0% / 12.5%** |
-| Isabel CLOUD 3D | 0.099 | 8 / 16 | 43.7% / 39.0% |
-| Isabel U 2D | 0.016 | 32 / 64 | 100% / 100% |
-| Isabel U 3D | 0.013 | 8 / 16 | 99.8% / 99.8% |
+Nine Isabel fields in 3D at B=16, sorted by smoothness — the prediction holds as a
+**gradient rather than a threshold**:
+
+| field | smoothness | 2-quad infeasible |
+|---|---|---|
+| TC | 0.0017 | 100.0% |
+| QVAPOR | 0.0106 | 98.4% |
+| U | 0.0132 | 99.8% |
+| QGRAUP | 0.0323 | 94.7% |
+| QSNOW | 0.0453 | 89.4% |
+| QRAIN | 0.0563 | 87.1% |
+| QICE | 0.0593 | 48.5% |
+| QCLOUD | 0.0967 | **24.7%** |
+| CLOUD | 0.0993 | 39.0% |
+
+Monotone except QCLOUD and CLOUD swapping at nearly identical smoothness, so feasibility
+is forecastable approximately rather than sharply.
+
+Two things that table settles. **No real 3D atmospheric field got below 24.7%**, where
+instrument data reached 4.2% — real simulation output is harder than instrument data
+across the board. And **dimension matters as much as smoothness**: CLOUD reads 0.0% in 2D
+at B=32 and 39.0% in 3D at B=16, so 2D slices are far more feasible than 3D volumes and
+the earlier 2D numbers overstated the 3D case.
 
 So two quadratics is **field-dependent, not discipline-dependent** — it is not that CFD
 output can't do it, but that smooth fields can't, whatever their provenance. One awkward
@@ -379,14 +500,29 @@ data — a Hubble image and an fMRI volume, both bundled with `astropy` and `nib
 checks run without a download. The 3D fields are 96×96×16 (real) and 64³ (synthetic);
 the 2D fields 256² to 256×384.
 
-Hurricane Isabel (SDRBench) is done — see the validation table above. Two fields, three
-codecs, 2D and 3D.
+Hurricane Isabel (SDRBench) is done, and more thoroughly than a single snapshot: thirteen
+fields are available and nine were swept for the strata, the six hydrometeor species were
+used for budget closure, and consecutive timesteps (44, 45, 46, 48) of TC and CLOUD were
+used for the differencing results. Three codecs, 2D and 3D.
 
-Still open: more than two fields and more than one timestep from Isabel; a second
-community benchmark (NYX, SCALE-LetKF and Miranda are the usual companions); and whether
-the SZ3 rate ceiling moves with its tuning rather than only with block size. The in-loop
-results in the paused section use one real codec (ZFP), a crude divergence criterion, and
-a self-consistency reference rather than a literature value.
+Still open:
+
+- **A second community benchmark.** NYX is the natural next one since cosmology is a named
+  use case; SCALE-LetKF and Miranda are the usual companions.
+- **MGARD as a fourth codec.** Not on PyPI, so it needs a CMake build with protobuf —
+  hours rather than the minutes SZ3 took. Three codecs across three algorithm classes
+  already support the codec-agnostic claim, so this is breadth rather than evidence.
+- **SZ3 predictor modes.** Its rate ceiling is what pins usable granularity at 32³, and
+  only the default `ALGO_INTERP_LORENZO` has been tested. `LORENZO_REG`, `INTERP` and
+  `NOPRED` have different block sensitivity and one of them may lift the ceiling.
+- **A float32 sidecar.** The float64 requirement above is argued, not measured.
+- **Non-block-aligned region queries.** The fractional-rim decode is specified but not
+  implemented, so "arbitrary bounding box" is currently true in principle only.
+- **Scale.** Nothing here exceeds 96×256×256. Nothing in the method depends on size, but
+  the sidecar-fits-in-memory figure deserves one honest large run.
+
+The in-loop results in the paused section use one real codec (ZFP), a crude divergence
+criterion, and a self-consistency reference rather than a literature value.
 
 ## Related
 
@@ -397,6 +533,4 @@ a self-consistency reference rather than a literature value.
   Validation Section 3 is the in-loop compressed-state case the paused line above
   reproduces and reframes.
 
-## License
-
-Apache 2.0.
+Closed
