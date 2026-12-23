@@ -19,6 +19,10 @@ A single global scale pins the total to 2e-16 while leaving the worst sub-region
 4.4–4.6% on smooth fields — barely moved from doing nothing. Cost to upgrade from one
 guarantee to the other: **one float per block.**
 
+(`0.000%` in that last column is three-decimal rounding of a relative error around 1e-16,
+not exactness in a stronger sense than the tables further down. Every "exact" claim in
+this repo means *to float64 round-off*.)
+
 This repo is the storage-case mechanism: which conserved quantities can be made exact
 per region, how, and where the boundary is.
 
@@ -32,7 +36,11 @@ three numbers — the exact block mean `mu`, one correction scalar `s`, and the 
 exact energy `E` — and decode the block as `mu + s*(block_hat - mean(block_hat))`.
 
 Mass is exact because `mu` is stored exactly and the residual is zero-mean. Energy is
-exact because `s` was solved to make it so, `s² = (E - N·mu²) / Σ(block_hat - mean_hat)²`.
+exact because `s` was solved to make it so, `s² = (E - N·mu²) / Σ(block_hat - mean_hat)²`,
+taking the **positive** root so the fluctuation field keeps its sign, and clamping the
+numerator at zero before the square root — Cauchy–Schwarz guarantees it is non-negative
+analytically, but rounding can put it a hair below for a near-constant block, and the
+clamp is what stops that becoming a `NaN`.
 Region reads need no decompression at all: sum the stored `E` or `mu` over the region's
 blocks, and the correction guarantees the data you decompress actually carries them.
 
@@ -72,7 +80,12 @@ of magnitude on per-block energy. The guarantee doesn't depend on how good the c
 fpzip at precision 20 is ~100× less accurate than ZFP here and lands at the same 1e-16.
 
 `rate` is the price of region-addressability: blocks compressed independently, plus three
-float64 per block, against the same codec compressing the whole array in one call. It's
+float64 per block, against the same codec compressing the whole array in one call. Values
+below 1.00× are real, not a denominator bug — fpzip alone, with none of this layer's code
+involved, compresses some fields *smaller* in blocks than whole. Two candidate
+explanations (predictor-state resets, and per-block homogeneity) were tested and neither
+held: blocking cost correlates **+0.27** with field heterogeneity, the opposite sign the
+homogeneity account predicts. The effect is measured and currently unexplained. It's
 **codec-dependent** — 1.01–1.10× for ZFP, 0.99–1.13× for fpzip, but 1.13–1.96× for SZ3,
 whose predictor benefits most from long contiguous runs and so loses most from blocking.
 Larger blocks narrow the gap.
@@ -110,9 +123,14 @@ deterministic zero-mean pattern carries the energy instead. On Isabel this fires
 56–72% of CLOUD blocks under ZFP and fpzip, so it is load-bearing on real data rather
 than an edge case.
 
-Its cost is bounded by construction: the injected per-sample amplitude is the block's own
-standard deviation, and the codec flattened that block *because* its variation fell below
-tolerance. Local RMS error on synthesised blocks goes up by exactly √2 (measured
+Two cases hide under "flattened" and they behave differently. A block that was genuinely
+**constant** has `E = N·mu²` exactly, so the residual is zero and *nothing* is injected.
+A block that was **near-constant but below tolerance** had real variation `σ`, which the
+codec discarded; there the pattern carries `σ` back.
+
+Its cost in the second case is bounded by construction: the injected per-sample amplitude
+is that same `σ`, and the codec discarded it *because* it fell below tolerance.
+Local RMS error on synthesised blocks goes up by exactly √2 (measured
 1.111e-07 against 7.855e-08 for flattening); global NRMSE is identical to five digits.
 In the emptiest region of a test field the injected standard deviation was 3.80e-07 —
 1.9e-05 of the codec tolerance, and four orders below the original's own variation.
@@ -133,17 +151,35 @@ own numerical noise, landing at 9.8e-09 instead of 1e-16 on `fmri_slice`. Cappin
 amplification at `S_MAX` and synthesising above the cap restores machine precision. Worth
 recording as an argument for testing a layer like this on more than one backend.
 
-Cauchy–Schwarz gives `E ≥ N·mu²` always, equality only for a constant block, so the
-numerator is never genuinely negative. Where a block must be synthesised, a deterministic
-unit-norm checkerboard carries the residual, and that costs nothing measurable — RMSE is
-identical to four digits, because the blocks a codec flattens were nearly constant already.
-
 Each backend is a five-line class. Adding MGARD or anything else block-decomposable means
 writing one more.
+
+**Sidecar requirements.** `mu` and `E` must be stored as **float64** — the 1e-16 claims
+are float64 round-off, and float32 scalars would cap the guarantee near 1e-7, which is
+worse than some codecs' own error. The three scalars should live in a fixed-stride
+sidecar rather than interleaved after variable-length codec frames, so a region query can
+seek directly to a block's record without walking the stream, and so a truncated store
+still has a well-formed prefix of the sidecar.
+
+**Block-aligned regions only.** Every exactness claim here is for regions whose bounds
+fall on block boundaries. An arbitrary bounding box is exact over its interior blocks and
+needs its fractional rim decoded and summed directly, so the cost of an arbitrary query
+scales with its surface rather than its volume. That is a property worth designing a
+query API around, not a limitation to discover later.
 
 ---
 
 ## What you get, by invariant kind
+
+The whole result splits into two regimes, and they are implemented by different parts of
+this repo:
+
+| | what it gives | how | cost |
+|---|---|---|---|
+| **Mass + one quadratic** | sub-region exact, codec treated as a black box | `songbird_layer.py` over ZFP, fpzip or SZ3 | three float64 per block, 1.00–1.31× rate with ZFP |
+| **Mass + two quadratics** | sub-region exact including enstrophy and its face couplings | `songbird_region_reads.py` + `songbird_bubble_split.py`, own transform, not black-box | boundary/interior decoupling, and spectral-breadth limited |
+
+The first is the practical, adoptable one. The second is where the research question lives.
 
 ### Linear invariants — free, any number
 
