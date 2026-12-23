@@ -77,6 +77,53 @@ float64 per block, against the same codec compressing the whole array in one cal
 whose predictor benefits most from long contiguous runs and so loses most from blocking.
 Larger blocks narrow the gap.
 
+### Validated on Hurricane Isabel
+
+The community benchmark (SDRBench, 100×500×500, two fields: `CLOUDf48` and `Uf48`),
+cropped to 96×256×256 with a mid-depth slice for the 2D rows. Every codec, both
+dimensions, both fields:
+
+| codec | field | dim | B | mass | E block | E region | E plain | rate | synth |
+|---|---|---|---|---|---|---|---|---|---|
+| zfp | CLOUD | 2 | 32 | 3.99e-16 | 3.56e-16 | 3.41e-16 | 5.94e-05 | 1.10× | 65.6% |
+| zfp | U | 2 | 32 | 2.95e-16 | 2.92e-16 | 2.92e-16 | 1.03e-04 | 1.05× | 0.0% |
+| zfp | CLOUD | 3 | 16 | 1.40e-15 | 1.32e-15 | 1.49e-15 | 9.97e-06 | 1.04× | 56.6% |
+| zfp | U | 3 | 16 | 8.28e-16 | 6.90e-16 | 3.49e-16 | 1.64e-05 | **1.02×** | 0.0% |
+| fpzip | CLOUD | 3 | 16 | 1.85e-15 | 1.24e-15 | 1.34e-15 | 2.84e-03 | 1.09× | 56.6% |
+| fpzip | U | 3 | 16 | 8.28e-16 | 5.17e-16 | 4.69e-16 | 2.96e-03 | 1.06× | 0.0% |
+| sz3 | CLOUD | 3 | 16 | 9.79e-16 | 8.90e-16 | 1.49e-15 | 5.16e-05 | 2.27× | 0.0% |
+| sz3 | U | 3 | 16 | 7.24e-16 | 5.17e-16 | 3.43e-16 | 3.27e-04 | 1.93× | 0.0% |
+
+Mass and energy exact to 1e-16 per block and per region, on the benchmark, over three
+codecs. Uncorrected error on the same quantities runs 1e-5 to 3e-3.
+
+**The SZ3 rate ceiling sets the product's granularity.** In 3D, SZ3 costs 1.16–1.23× at
+B=32, 1.93–2.27× at B=16, and 5.55–7.12× at B=8; in 2D it costs 2.25–2.59× even at B=32.
+ZFP stays at 1.00–1.31× throughout and fpzip at 0.96–1.68×. So with SZ3 the usable
+envelope is 32³ regions in 3D, and finer granularity needs ZFP. That is a constraint to
+state up front rather than discover in deployment.
+
+### The synthesis fallback, measured
+
+Where a codec flattens a block outright there is no residual to scale, and a
+deterministic zero-mean pattern carries the energy instead. On Isabel this fires on
+56–72% of CLOUD blocks under ZFP and fpzip, so it is load-bearing on real data rather
+than an edge case.
+
+Its cost is bounded by construction: the injected per-sample amplitude is the block's own
+standard deviation, and the codec flattened that block *because* its variation fell below
+tolerance. Local RMS error on synthesised blocks goes up by exactly √2 (measured
+1.111e-07 against 7.855e-08 for flattening); global NRMSE is identical to five digits.
+In the emptiest region of a test field the injected standard deviation was 3.80e-07 —
+1.9e-05 of the codec tolerance, and four orders below the original's own variation.
+Flattening instead produces visible blocking at the same amplitude, so this replaces one
+artifact with another and gains exact energy: 6e-16 against flattening's 6.4e-13.
+
+**The pattern must be zero-mean.** A deterministic *random* pattern was tested and gives
+1.26e-10 rather than 1e-16, because a nonzero mean corrupts the `mu + zero-mean-residual`
+decomposition both mass and energy exactness rest on. A checkerboard and the lowest DCT
+mode both qualify; anything noise-like must be centred first.
+
 ### A conditioning bug a single codec wouldn't have found
 
 `s = sqrt(resid/rr)` is ill-conditioned as `rr → 0`. ZFP and fpzip flatten a near-uniform
@@ -122,14 +169,35 @@ while the quadratic one lands exactly.
 It need not be energy. Enstrophy alone corrects to `1.7e-16` the same way; any
 positive-definite diagonal quadratic form in the block basis qualifies.
 
-### Two quadratic invariants — available on real data, obstructed on smooth idealised fields
+### Two quadratic invariants — field-dependent, and predictable in advance
 
-Feasibility tracks **spectral breadth**. Real measured data carries broadband content, so
-the surviving coefficients span enough of the (energy, enstrophy) plane for the two-target
-solve to close. Smooth solver fields with steep spectra do not.
+Feasibility tracks **spectral breadth**, and a single smoothness number predicts it
+before the solve is attempted. Broadband content leaves the surviving coefficients
+spanning enough of the (energy, enstrophy) plane for the two-target solve to close;
+steep-spectrum fields do not.
+
+Isabel tested that prediction on data the rule had never seen, and it held — including
+against my own expectation about which field would be which. `CLOUD` is *rough*
+(smoothness 0.099 in 3D, 0.135 on a slice) because cloud boundaries are sharp, and the
+two-quadratic solve largely closes. `U` is *smoother than my shear layer* (0.013 / 0.016)
+because velocity fields are large-scale, and it does not close at all:
+
+| field | smoothness | B | 2-quad infeasible |
+|---|---|---|---|
+| Isabel CLOUD 2D | 0.135 | 32 / 64 | **0.0% / 12.5%** |
+| Isabel CLOUD 3D | 0.099 | 8 / 16 | 43.7% / 39.0% |
+| Isabel U 2D | 0.016 | 32 / 64 | 100% / 100% |
+| Isabel U 3D | 0.013 | 8 / 16 | 99.8% / 99.8% |
+
+So two quadratics is **field-dependent, not discipline-dependent** — it is not that CFD
+output can't do it, but that smooth fields can't, whatever their provenance. One awkward
+pairing follows and is worth stating rather than burying: enstrophy is the invariant you
+would most want alongside energy *for a velocity field*, and velocity is exactly where
+the solve fails.
 
 | field | B | blocks where both are infeasible |
 |---|---|---|
+| Isabel CLOUD 2D | 32 | **0.0%** |
 | astro_2d (Hubble) | 64 | **4.2%** |
 | astro_2d (Hubble) | 32 | 37.5% |
 | fmri_slice (real) | 32 | 14.3% |
@@ -248,6 +316,7 @@ truncate it and the partial store still reports exactly what it currently holds.
 | `songbird_region_reads.py` | The region-read mechanism: per-block invariants, face couplings, exact queries on arbitrary block-aligned regions. |
 | `songbird_bubble_split.py` | The boundary/interior split. Demonstrates exact decoupling and the per-block energy correction; records the enstrophy obstruction. |
 | `songbird_layer.py` | The layer, dimension-general, over ZFP, fpzip and SZ3 — exact regional mass and energy at three floats per block, codec treated as a black box. **Start here.** |
+| `isabel_benchmark.py`, `isabel_benchmark_colab.ipynb` | The Hurricane Isabel benchmark, self-contained: downloads from the SDRBench mirror, builds SZ3, runs the layer, the strata and the rate curve. Script and notebook forms of the same thing. |
 | `sz3py.py`, `szwrap/`, `BUILD_SZ3.md` | Optional SZ3 backend: a ctypes binding and a small C++ wrapper, with step-by-step build notes. SZ3 has no PyPI package; the layer skips it if absent. |
 | `songbird_invariant_strata.py` | How many invariants are obtainable and of which kinds: all three strata with their evidence, including the two-quadratic boundary. |
 | `strata3d.py` | The 3D mechanism and the real-data confirmation: per-block 3D DCT, three face scalars per block, measured overhead, and the strata run on a Hubble image, an fMRI slice and a real 3D fMRI volume. |
@@ -274,10 +343,14 @@ data — a Hubble image and an fMRI volume, both bundled with `astropy` and `nib
 checks run without a download. The 3D fields are 96×96×16 (real) and 64³ (synthetic);
 the 2D fields 256² to 256×384.
 
-Not yet done: a community compression benchmark. Hurricane Isabel through SDRBench is the
-one reviewers will expect, and `corpus.py`'s loader takes a path to it directly. The
-in-loop results in the paused section use one real codec (ZFP), a crude divergence
-criterion, and a self-consistency reference rather than a literature value.
+Hurricane Isabel (SDRBench) is done — see the validation table above. Two fields, three
+codecs, 2D and 3D.
+
+Still open: more than two fields and more than one timestep from Isabel; a second
+community benchmark (NYX, SCALE-LetKF and Miranda are the usual companions); and whether
+the SZ3 rate ceiling moves with its tuning rather than only with block size. The in-loop
+results in the paused section use one real codec (ZFP), a crude divergence criterion, and
+a self-consistency reference rather than a literature value.
 
 ## Related
 
