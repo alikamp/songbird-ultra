@@ -1,10 +1,4 @@
-
-
-## Related
-
-- [conserved-field-compression](https://github.com/alikamp/conserved-field-compression) —
-  the codec-agnostic closed-form layer this builds on. Its guarantee is the global
-  integral; this repo's is the regional one.# songbird-ultra
+# songbird-ultra
 
 **Exact conserved quantities for any sub-region of a compressed scientific field, read without decoding it.**
 
@@ -27,6 +21,44 @@ guarantee to the other: **one float per block.**
 
 This repo is the storage-case mechanism: which conserved quantities can be made exact
 per region, how, and where the boundary is.
+
+---
+
+## It's a layer, not a codec
+
+The guarantee rides on top of whatever codec a facility already runs. Nothing in it
+inspects the codec's internals. Per block, alongside the codec's own bitstream, store
+three numbers — the exact block mean `mu`, one correction scalar `s`, and the block's
+exact energy `E` — and decode the block as `mu + s*(block_hat - mean(block_hat))`.
+
+Mass is exact because `mu` is stored exactly and the residual is zero-mean. Energy is
+exact because `s` was solved to make it so, `s² = (E - N·mu²) / Σ(block_hat - mean_hat)²`.
+Region reads need no decompression at all: sum the stored `E` or `mu` over the region's
+blocks, and the correction guarantees the data you decompress actually carries them.
+
+Measured over real ZFP at fixed accuracy, tolerance = 0.02σ:
+
+| field | B | mass err | E err, block | E err, region | E err, plain ZFP | rate cost |
+|---|---|---|---|---|---|---|
+| astro_2d (Hubble) | 32 | 1.97e-16 | 2.55e-16 | 5.36e-16 | 1.58e-05 | 1.04× |
+| astro_2d (Hubble) | 64 | 1.58e-16 | 3.15e-17 | 3.70e-16 | 1.36e-05 | **1.01×** |
+| fmri_slice (real) | 32 | 3.75e-16 | 2.69e-16 | 3.97e-16 | 5.57e-04 | 1.05× |
+| ns2d_turbulence | 32 | 3.19e-16 | 3.51e-16 | 6.81e-16 | 1.65e-04 | 1.03× |
+| diffusion_blobs | 32 | 2.63e-16 | 2.62e-16 | 4.20e-16 | 3.76e-05 | 1.11× |
+
+Per-block energy improves by ten to twelve orders of magnitude over plain ZFP. The rate
+cost is the price of making the store region-addressable at all — blocks compressed
+independently, plus three float64 per block — measured against the same codec compressing
+the whole array in one call. Reconstruction RMSE is unchanged or marginally better.
+
+Cauchy–Schwarz gives `E ≥ N·mu²` always, equality only for a constant block, so the
+numerator is never genuinely negative. Where a codec returns a perfectly constant block
+there is no residual to scale, and a deterministic unit-norm checkerboard carries it
+instead — which costs nothing measurable, since the blocks a codec flattens are the ones
+that were nearly constant already. Zero infeasible blocks on every field tested.
+
+Swapping ZFP for SZ, MGARD or anything else block-decomposable means replacing two
+functions.
 
 ---
 
@@ -181,7 +213,8 @@ truncate it and the partial store still reports exactly what it currently holds.
 | `corpus.py` | Generates `data/*.npy`: four 2D regimes spanning three orders of magnitude in smoothness. Three are solver output (pseudo-spectral Navier–Stokes, a Kelvin–Helmholtz shear layer, diffusion), one synthetic `k^-5/3` control. |
 | `songbird_region_reads.py` | The region-read mechanism: per-block invariants, face couplings, exact queries on arbitrary block-aligned regions. |
 | `songbird_bubble_split.py` | The boundary/interior split. Demonstrates exact decoupling and the per-block energy correction; records the enstrophy obstruction. |
-| `songbird_invariant_strata.py` | The canonical result: all three strata with their evidence, including the two-quadratic boundary. **Start here.** |
+| `songbird_codec_layer.py` | The layer over real ZFP — exact regional mass and energy at three floats per block, with the codec treated as a black box. **Start here.** |
+| `songbird_invariant_strata.py` | How many invariants are obtainable and of which kinds: all three strata with their evidence, including the two-quadratic boundary. |
 | `strata3d.py` | The 3D mechanism and the real-data confirmation: per-block 3D DCT, three face scalars per block, measured overhead, and the strata run on a Hubble image, an fMRI slice and a real 3D fMRI volume. |
 
 ### Paused line: in-loop compressed-state LBM
@@ -206,6 +239,9 @@ data — a Hubble image and an fMRI volume, both bundled with `astropy` and `nib
 checks run without a download. The 3D fields are 96×96×16 (real) and 64³ (synthetic);
 the 2D fields 256² to 256×384.
 
+The layer itself is measured over real ZFP; SZ was not reachable (the `pysz` bindings
+need SZ3's shared library). Confirming it over a second codec is cheap — two functions.
+
 Not yet done: a community compression benchmark. Hurricane Isabel through SDRBench is the
 one reviewers will expect, and `corpus.py`'s loader takes a path to it directly. The
 in-loop results in the paused section use one real codec (ZFP), a crude divergence
@@ -216,14 +252,6 @@ criterion, and a self-consistency reference rather than a literature value.
 - [conserved-field-compression](https://github.com/alikamp/conserved-field-compression) —
   the codec-agnostic closed-form layer this builds on. Its guarantee is the global
   integral; this repo's is the regional one.
-- [kpbm](https://github.com/alikamp/kpbm) — D3Q19 solver with a field-local stabiliser.
-  Validation Section 3 is the in-loop compressed-state case the paused line above
-  reproduces and reframes.
-
-## License
-
-Apache 2.0.
-
 - [kpbm](https://github.com/alikamp/kpbm) — D3Q19 solver with a field-local stabiliser.
   Validation Section 3 is the in-loop compressed-state case the paused line above
   reproduces and reframes.
