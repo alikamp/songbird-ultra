@@ -36,29 +36,63 @@ exact because `s` was solved to make it so, `s² = (E - N·mu²) / Σ(block_hat 
 Region reads need no decompression at all: sum the stored `E` or `mu` over the region's
 blocks, and the correction guarantees the data you decompress actually carries them.
 
-Measured over real ZFP at fixed accuracy, tolerance = 0.02σ:
+Measured over **three codecs of three different algorithm classes**, in 2D and 3D, from
+one dimension-general implementation:
 
-| field | B | mass err | E err, block | E err, region | E err, plain ZFP | rate cost |
-|---|---|---|---|---|---|---|
-| astro_2d (Hubble) | 32 | 1.97e-16 | 2.55e-16 | 5.36e-16 | 1.58e-05 | 1.04× |
-| astro_2d (Hubble) | 64 | 1.58e-16 | 3.15e-17 | 3.70e-16 | 1.36e-05 | **1.01×** |
-| fmri_slice (real) | 32 | 3.75e-16 | 2.69e-16 | 3.97e-16 | 5.57e-04 | 1.05× |
-| ns2d_turbulence | 32 | 3.19e-16 | 3.51e-16 | 6.81e-16 | 1.65e-04 | 1.03× |
-| diffusion_blobs | 32 | 2.63e-16 | 2.62e-16 | 4.20e-16 | 3.76e-05 | 1.11× |
+**ZFP** — transform, fixed-accuracy (tolerance 0.02σ)
 
-Per-block energy improves by ten to twelve orders of magnitude over plain ZFP. The rate
-cost is the price of making the store region-addressable at all — blocks compressed
-independently, plus three float64 per block — measured against the same codec compressing
-the whole array in one call. Reconstruction RMSE is unchanged or marginally better.
+| field | dim | B | mass | E block | E region | E plain | rate | synth |
+|---|---|---|---|---|---|---|---|---|
+| astro_2d | 2 | 32 | 1.97e-16 | 2.55e-16 | 5.36e-16 | 1.58e-05 | 1.04× | 0.0% |
+| fmri_slice | 2 | 32 | 2.81e-16 | 2.69e-16 | 3.97e-16 | 5.57e-04 | 1.05× | 16.7% |
+| ns2d_turbulence | 2 | 32 | 5.32e-16 | 3.51e-16 | 3.06e-16 | 1.65e-04 | 1.03× | 0.0% |
+| fmri_3d | 3 | 16 | 5.37e-16 | 2.76e-16 | 4.90e-16 | 6.59e-05 | **1.01×** | 16.7% |
+| fmri_3d | 3 | 8 | 6.67e-16 | 6.09e-16 | 1.59e-15 | 1.10e-04 | 1.10× | 33.0% |
+
+**fpzip** — predictive, fixed-precision (precision 20)
+
+| field | dim | B | mass | E block | E region | E plain | rate | synth |
+|---|---|---|---|---|---|---|---|---|
+| astro_2d | 2 | 32 | 9.85e-17 | 1.28e-16 | 3.55e-16 | 2.88e-03 | 1.04× | 0.0% |
+| fmri_slice | 2 | 32 | 4.68e-16 | 2.69e-16 | 5.27e-16 | 2.70e-03 | **0.99×** | 16.7% |
+| ns2d_turbulence | 2 | 32 | 3.99e-16 | 5.27e-16 | 4.38e-16 | 2.95e-03 | 1.06× | 0.0% |
+| fmri_3d | 3 | 16 | 4.29e-16 | 4.15e-16 | 3.33e-16 | 2.38e-03 | 1.01× | 16.7% |
+
+**SZ3** — prediction + quantisation, absolute error bound (0.02σ)
+
+| field | dim | B | mass | E block | E region | E plain | rate | synth |
+|---|---|---|---|---|---|---|---|---|
+| astro_2d | 2 | 32 | 1.97e-16 | 2.55e-16 | 3.93e-16 | 2.44e-04 | 1.59× | 0.0% |
+| fmri_slice | 2 | 32 | 2.81e-16 | 2.69e-16 | 3.97e-16 | 5.04e-03 | 1.44× | 16.7% |
+| ns2d_turbulence | 2 | 32 | 4.26e-16 | 3.51e-16 | 4.18e-16 | 1.44e-03 | 1.38× | 0.0% |
+| fmri_3d | 3 | 16 | 6.44e-16 | 4.84e-16 | 6.35e-16 | 9.95e-03 | 1.13× | 0.0% |
+
+`E plain` is the same quantity without the layer, so the layer buys eight to twelve orders
+of magnitude on per-block energy. The guarantee doesn't depend on how good the codec is —
+fpzip at precision 20 is ~100× less accurate than ZFP here and lands at the same 1e-16.
+
+`rate` is the price of region-addressability: blocks compressed independently, plus three
+float64 per block, against the same codec compressing the whole array in one call. It's
+**codec-dependent** — 1.01–1.10× for ZFP, 0.99–1.13× for fpzip, but 1.13–1.96× for SZ3,
+whose predictor benefits most from long contiguous runs and so loses most from blocking.
+Larger blocks narrow the gap.
+
+### A conditioning bug a single codec wouldn't have found
+
+`s = sqrt(resid/rr)` is ill-conditioned as `rr → 0`. ZFP and fpzip flatten a near-uniform
+block outright, giving `rr = 0` exactly, which the synthesis path already handled. SZ3
+instead leaves a *tiny nonzero* residual — so `s` went enormous and amplified the codec's
+own numerical noise, landing at 9.8e-09 instead of 1e-16 on `fmri_slice`. Capping
+amplification at `S_MAX` and synthesising above the cap restores machine precision. Worth
+recording as an argument for testing a layer like this on more than one backend.
 
 Cauchy–Schwarz gives `E ≥ N·mu²` always, equality only for a constant block, so the
-numerator is never genuinely negative. Where a codec returns a perfectly constant block
-there is no residual to scale, and a deterministic unit-norm checkerboard carries it
-instead — which costs nothing measurable, since the blocks a codec flattens are the ones
-that were nearly constant already. Zero infeasible blocks on every field tested.
+numerator is never genuinely negative. Where a block must be synthesised, a deterministic
+unit-norm checkerboard carries the residual, and that costs nothing measurable — RMSE is
+identical to four digits, because the blocks a codec flattens were nearly constant already.
 
-Swapping ZFP for SZ, MGARD or anything else block-decomposable means replacing two
-functions.
+Each backend is a five-line class. Adding MGARD or anything else block-decomposable means
+writing one more.
 
 ---
 
@@ -213,7 +247,8 @@ truncate it and the partial store still reports exactly what it currently holds.
 | `corpus.py` | Generates `data/*.npy`: four 2D regimes spanning three orders of magnitude in smoothness. Three are solver output (pseudo-spectral Navier–Stokes, a Kelvin–Helmholtz shear layer, diffusion), one synthetic `k^-5/3` control. |
 | `songbird_region_reads.py` | The region-read mechanism: per-block invariants, face couplings, exact queries on arbitrary block-aligned regions. |
 | `songbird_bubble_split.py` | The boundary/interior split. Demonstrates exact decoupling and the per-block energy correction; records the enstrophy obstruction. |
-| `songbird_codec_layer.py` | The layer over real ZFP — exact regional mass and energy at three floats per block, with the codec treated as a black box. **Start here.** |
+| `songbird_layer.py` | The layer, dimension-general, over ZFP, fpzip and SZ3 — exact regional mass and energy at three floats per block, codec treated as a black box. **Start here.** |
+| `sz3py.py`, `szwrap/`, `BUILD_SZ3.md` | Optional SZ3 backend: a ctypes binding and a small C++ wrapper, with step-by-step build notes. SZ3 has no PyPI package; the layer skips it if absent. |
 | `songbird_invariant_strata.py` | How many invariants are obtainable and of which kinds: all three strata with their evidence, including the two-quadratic boundary. |
 | `strata3d.py` | The 3D mechanism and the real-data confirmation: per-block 3D DCT, three face scalars per block, measured overhead, and the strata run on a Hubble image, an fMRI slice and a real 3D fMRI volume. |
 
@@ -238,9 +273,6 @@ The strata are confirmed in 2D and 3D, on solver fields (`corpus.py`) and on rea
 data — a Hubble image and an fMRI volume, both bundled with `astropy` and `nibabel` so the
 checks run without a download. The 3D fields are 96×96×16 (real) and 64³ (synthetic);
 the 2D fields 256² to 256×384.
-
-The layer itself is measured over real ZFP; SZ was not reachable (the `pysz` bindings
-need SZ3's shared library). Confirming it over a second codec is cheap — two functions.
 
 Not yet done: a community compression benchmark. Hurricane Isabel through SDRBench is the
 one reviewers will expect, and `corpus.py`'s loader takes a path to it directly. The
