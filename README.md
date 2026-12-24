@@ -2,6 +2,8 @@
 
 **Exact conserved quantities for any sub-region of a compressed scientific field, read without decoding it.**
 
+Patent pending. U.S. Provisional Application No. 64/229,400, filed 24 December 2026
+
 A global conservation layer makes a field's *total* integral exact. That is a different
 guarantee from making *every sub-region* exact — and sub-regions are what analysts
 actually query: a storm cell, a cluster, a wake, a slab. Correcting the total
@@ -533,4 +535,4 @@ criterion, and a self-consistency reference rather than a literature value.
   Validation Section 3 is the in-loop compressed-state case the paused line above
   reproduces and reframes.
 
-Closed
+Patent pending. U.S. Provisional Application No. 64/229,400, filed 24 December 2026
