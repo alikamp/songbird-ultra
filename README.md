@@ -4,11 +4,19 @@
 
 Patent pending. U.S. Provisional Application No. 64/229,400, filed 24 December 2026
 
-A global conservation layer makes a field's *total* integral exact. That is a different
-guarantee from making *every sub-region* exact — and sub-regions are what analysts
-actually query: a storm cell, a cluster, a wake, a slab. Correcting the total
-redistributes error rather than removing it, so it can pile up in one region and cancel
-against another.
+The groundwork is our published layer, [*Codec-Agnostic Exact Conservation in
+Lossy Scientific Data Compression*](https://github.com/alikamp/conserved-field-compression)
+(Parks & Burtscher, IEEE Big Data 2026): a closed-form correction that makes a
+field's total integral exact after any error-bounded lossy compressor — over any
+codec, from two stored scalars per field.
+
+An exact total is a different guarantee from an exact sub-region, and sub-regions
+are what analysts query: a storm cell, a cluster, a wake, a slab. A global
+correction redistributes error rather than removing it, so it can pile up in one
+region and cancel against another. On Hurricane Isabel, the worst case sub-region
+still sits 4.6% off after the total has been pinned exactly.
+
+That gap is what this repository closes.
 
 | field | global E error after correction | worst region, no correction | worst region, global correction | worst region, per-block |
 |---|---|---|---|---|
