@@ -138,6 +138,83 @@ B=20, against 2.41% in 3D. Keep the 2D figure in any writeup -- it is the
 honest worst case, and the sidecar there is larger than the data it annotates.
 
 
+### Against QPET (the baseline that matters)
+
+QPET (Liu et al. 2025) is the closest published system: it bounds the error of a
+derived quantity over fixed blocks, and its regional mode takes the same block
+edge we use. Run on Isabel at 20^3 bounding the mean of x^2, with `-M` set so
+both methods hold the same point-wise bound, each at its best operating point:
+
+| field | codec | layer bits/pt | QPET bits/pt | ratio | layer E err | QPET E err |
+|---|---|---|---|---|---|---|
+| P      | sz3 | 0.515 | 0.884 | **0.58x** | 1e-15 | 1.00e-04 |
+| P      | zfp | 1.741 | 1.033 | 1.69x | 1e-15 | 1.87e-04 |
+| QCLOUD | sz3 | 0.656 | 0.369 | 1.78x | 1e-15 | 5.75e-05 |
+| QCLOUD | zfp | 0.919 | 0.692 | 1.33x | 1e-15 | 3.88e-05 |
+
+**Exactness costs 1.33-1.78x, and in one configuration costs nothing.** That is
+the cost claim. The 0.57-2.41% sidecar figure measures the layer against the
+same codec without it, which is not an alternative anyone would weigh.
+
+Two details worth keeping:
+
+- QPET hits its requested tolerance exactly (1.00e-02, 1.00e-03, 1.00e-04). No
+  over-delivery, so the comparison is honest on the error axis.
+- On QCLOUD its two tolerance settings give byte-identical files: the point-wise
+  bound is already tighter than the QoI bound needs, so its machinery never
+  engages. Where a field is sparse and the data bound tight, an approximate
+  scheme has nothing left to optimise.
+
+Without `-M` the comparison is meaningless and favours QPET by 2-3x, because it
+spends bits only on the derived quantity while the layer also holds the field.
+Build: cmake pulls SZ3/SZo/ZFP/SPERR itself (`cmake -S . -B build && cmake
+--build build -j`). CLI: `-b <backend> -f -3 nx ny nz -i <in> -q "x^2"
+-r <edge> -m REL <tol> -M ABS <bound> -z <out>`.
+
+### Operating point: ZFP quantises to bit planes
+
+ZFP settles on the bit plane below whatever absolute tolerance is requested, so
+it systematically under-delivers and the naive operating point overpays. P:
+
+| request | achieved | corrected | violations | bits/pt |
+|---|---|---|---|---|
+| 1x  | 0.206 | 0.206 | 0      | 2.899 |
+| 2x  | 0.425 | 0.419 | 0      | 2.268 |
+| 4x  | 0.792 | 0.783 | 0      | 1.741 |
+| 8x  | 1.604 | 1.600 | 3443   | 1.329 |
+| 16x | 3.659 | 3.650 | 68603  | 1.022 |
+| 32x | 6.854 | 6.805 | 498397 | 0.802 |
+
+**The correction never breaks.** Corrected tracks achieved at every multiplier
+out to 32x and is marginally better than the codec alone; the layer introduces
+no violation anywhere. Violations past 4x are the codec exceeding the science
+tolerance because it was asked to. Last safe request: 4x for P (1.741 bits/pt
+against 2.899), 2x for QCLOUD.
+
+An earlier theory -- that ZFP's unused headroom is what makes the correction
+free, so recovering it would cost the guarantee -- is **wrong**. max|s-1| is
+0.0019 on P/zfp. There is nothing to spend.
+
+### Region I/O
+
+Payload bytes per block divided by the 24 the sidecar reads. Scales with block
+volume and with codec bitrate.
+
+| B | zfp | sz3 |
+|---|---|---|
+| 20 | 42-174x | 20-38x |
+| 25 | 93-422x | 25-58x |
+| 50 | 672-2972x | 160-412x |
+
+Against the raw array instead: 1333x (20^3, f32), 41667x (50^3, f64). Not the
+comparison that matters -- anyone holding the raw array has no use for this.
+
+The README's 92x-5742x is ZFP-only; including SZ3 the floor is 20x, because
+SZ3's smaller payload is what the fixed sidecar replaces. 5742x is U/zfp
+extrapolated to 64^3. Note the tension: tuning ZFP from 1x to 4x cuts the
+bitrate by a third and cuts this ratio by the same factor. Compressing harder
+and reading regions cheaply pull against each other.
+
 ### Conditioning (why S_MAX exists)
 
 `s = sqrt(resid/rr)` is ill-conditioned as `rr → 0`. ZFP and fpzip flatten a
@@ -188,6 +265,12 @@ random perturbation of every interior coefficient.
 
 Keeping these so they are not re-attempted.
 
+- **The "headroom economics" theory.** The idea that ZFP's correction is free
+  *because* it leaves error budget unused, so recovering that budget (as QPET
+  does by auto-tuning) would cost the guarantee. Measured: at a 32x looser
+  request the correction is still free and still introduces no violation.
+  max|s-1| on P/zfp is 0.0019 -- the stretch term is negligible outright, not
+  conditionally. Tuning the request for size is free money.
 - **Over-delivery (`tol/k`) as a general point-wise fix.** Held on three 2D
   solver fields at k=1.25, fails on Isabel. QCLOUD/sz3 still violates at k=2.0
   (max/tol 1.307, 3 points) and the sweep is non-monotone: 1.25 -> 1.963,
@@ -230,42 +313,84 @@ Keeping these so they are not re-attempted.
 
 ## Open
 
-- [ ] **Non-block-aligned region queries** — not implemented. Current claims
+- [ ] **Non-block-aligned region queries** -- not implemented. Current claims
       cover any *union of blocks*. Do not overstate this.
-- [ ] **Re-run tolerance/headroom on Isabel** — current numbers are the 2D
-      solver corpus
-- [ ] **NYX** as a second community benchmark
-- [ ] **MGARD** as a fourth codec
-- [ ] **SZ3 predictor sweep** (`LORENZO_REG`, `INTERP`, `NOPRED`) — does the
-      1.13–1.96× rate ceiling lift?
-- [ ] **float32 sidecar** — measure the accuracy/size trade
-- [ ] Large-scale run
+- [ ] **NYX** as a second benchmark. The draft's weakest point is that
+      everything is Isabel; this is the one a referee will press.
+- [ ] **Two quadratics (energy + enstrophy) simultaneously.** Three
+      constructions attempted, none works on smooth fields, and the gap between
+      what a degrees-of-freedom count suggests and what the constructions reach
+      is unexplained. Open question, not a known limitation.
+- [ ] **Extrema overshoot.** Codecs return values outside the original's range;
+      a downstream clamp then silently discards error the invariants were
+      computed before. The correction can worsen it, since s>1 stretches
+      excursions outward. Observed causing silent data loss in one test.
+- [ ] **Re-measure region I/O** at 100x500x500 (README figures are from grids
+      no larger than 96x256x256).
+- [ ] **float32 sidecar** -- would halve the cost if mu survives it. The mean
+      must be pinned exactly for the mass argument, so the question is whether
+      f32 is exact enough relative to the data's own precision.
+- [ ] **MGARD** as a fourth codec; **SZ3 predictor sweep**
+      (`LORENZO_REG`, `INTERP`, `NOPRED`).
+- [ ] **GPU / large-scale run** -- Martin's SLEEK, if he takes it up.
+- [ ] Figures: the over-delivery sweep (the non-monotone QCLOUD excursion is
+      far more legible as a curve crossing the tolerance line), and
+      error-vs-bitrate against QPET.
 
 ---
 
 ## Related work to position against
 
-Published, and close enough that any write-up has to address them.
+All five read in full as of 30 Dec 2026. Positioning rests on two axes: whether
+the region must be fixed at compression time, and whether the result is exact.
+Every published system is approximate; only TOPIQ lets the region be chosen
+afterward. The remaining cell is empty.
 
-- Tyree et al., *Compression Safeguards: Building Trust into Lossy Data
-  Compression*, EGUsphere preprint 2026-4266, July 2026. Codec-agnostic
-  wrapper, declared requirements, corrections stored as differences,
-  requirements that vary by region. **Closest prior art.** Bounds declared
-  requirements rather than making anything exact; does not address conserved
-  quantities directly; decode-free reading not established.
-- Qin et al., *Accelerating Scientific Data Analytics Using Reconstruction-Free
-  Error Control*, CIKM '26, November 2026. Uses global statistics from the
-  original data to bound QoI error before reconstruction. QoIs are **pointwise**
-  (`max_i |f(x_i) − f(x̂_i)|`), not integrals; bounds are conservative, not
-  exact; statistics are global, not per-block; reconstruction still happens.
-- Gong et al., *Error-controlled progressive retrieval of scientific data under
-  derivable quantities of interest*, SC24. Progressive, MGARD-based, bounded.
-- Li et al., *EXaCTz*, arXiv 2604.01397, April 2026. Corrects lossy-compressed
-  data to preserve extremum graphs and contour trees — topological invariants
-  rather than integral ones, same post-hoc correction shape.
-- Bias-correction line: Enhancing ZFP (SIAM), and the DRBSD-5 climate paper.
-  Bias correction targets the *linear* integral statistically; the rescale
-  removes the *quadratic* residual deterministically. Distinct mechanisms.
+- **Tyree et al., *Compression Safeguards: building trust into lossy data
+  compression*, GMD 19(22) 11265-11335, DOI 10.5194/gmd-19-11265-2026,
+  published 25 Nov 2026.** Codec-agnostic wrapper; declared requirements
+  (point-wise abs/rel/ratio, derived QoIs, sign and value preservation,
+  stencils); corrections as point-wise binary differences, one pass from
+  intersected safe intervals; requirements may vary by region. States that its
+  implementation "does not yet support preserving global safety requirements"
+  and lists them as future work needing "iterative or incremental corrections";
+  also provides no unbiasedness safeguard. No decode-free reading, no per-block
+  statistics stored. **The closest prior art names our contribution as an open
+  problem** -- the ideal citation relationship. Robert Underwood is a co-author.
+- **QPET (Liu et al. 2025), VLDB vol 18 / arXiv 2412.02799.** Bounds the error
+  of a derived QoI, including the mean of x, x^2, x^3 over fixed blocks.
+  Point-wise bounds from a 2nd-order Taylor approximation plus, for multivariate
+  QoIs, a probabilistic argument at confidence beta that the paper says gives no
+  strict guarantee alone; the strict bound comes from a validation pass that
+  decompresses, measures, and losslessly stores out-of-bound points until it
+  holds. Outliers under 1% in their experiments, no formal scaling law. One QoI
+  per run; mean + second moment together not evaluated. Evaluated at 4^3 blocks.
+  **The real competitor. Bring this one to the attorney, not Tyree.**
+- **TOPIQ, arXiv 2608.26912 (2026).** Closest in architecture: stores per-block
+  error metadata (data mean and variance, error bias, error variance,
+  data-error covariance, spatial correlation index), ~9 KB per CESM field,
+  <0.1% of the data, and answers QoI queries at O(1) with **no decompression**.
+  Output is a calibrated confidence interval, "statistical, not deterministic".
+  So per-block metadata with decode-free regional aggregates **is published** --
+  claim exactness, not the architecture.
+- **MGARD-QoI.** Bounded linear functionals on a regular grid, mass included.
+  Computes an operator norm R_s and compresses at tau/R_s so the derived error
+  is bounded. Linear only; energy out of scope. Mechanism is over-delivery,
+  which our Isabel results show is insufficient for exactness.
+- **Qin et al., CIKM '26.** QoIs are point-wise (max over grid points of a
+  per-point transformation), statistics global not per-block, reconstruction
+  still happens. No integrals anywhere. Not a competitor on either axis.
+- Also: Gong et al. SC24 (progressive, MGARD-based, bounded); Li et al.
+  *EXaCTz* arXiv 2604.01397 (topological invariants, not integral ones);
+  bias-correction line (Enhancing ZFP, DRBSD-5 climate) -- targets the linear
+  integral statistically, distinct mechanism.
+
+**Our own prior work:** Parks & Burtscher, *Codec-Agnostic Exact Conservation in
+Lossy Scientific Data Compression*, IWBDR-6 at IEEE Big Data 2026. Global
+integrals exact across four codecs, 1D/2D/3D, single and multiple invariants.
+One correction has one degree of freedom, so it pins a total while leaving
+sub-regions wrong: on Isabel the worst sub-region was still 4.6% off with the
+global total exact. That gap is what the region-resolved layer addresses.
 
 ---
 
